@@ -1,7 +1,7 @@
 // Service worker: rende l'app disponibile senza connessione.
 // Mette in cache solo i file del programma; i dati personali non passano mai di qui.
 // Ad ogni nuova versione pubblicata, aumentare VERSION.
-const VERSION = 'psv-v1.0.1';
+const VERSION = 'psv-v1.1.3';
 const FILES = [
   './',
   './index.html',

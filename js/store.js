@@ -3,6 +3,7 @@
 
 import {
   generateDek, wrapDek, unwrapDek, encryptJson, decryptJson, normalizeAnswer,
+  kekFromPrf, wrapDekWithKek, unwrapDekWithKek, randomBytes,
 } from './crypto.js';
 
 const DB_NAME = 'personal-secure-vault';
@@ -151,6 +152,35 @@ export async function recover(answer, newPassword) {
   return session;
 }
 
+// ---------- Face ID ----------
+
+/** Dati pubblici della passkey (non segreti), o null se Face ID non è attivo. */
+export async function getBio() {
+  const meta = await getMeta();
+  return meta?.bio ? { credId: meta.bio.credId, prfSalt: meta.bio.prfSalt } : null;
+}
+
+/** Identificativo stabile dell'utente per la passkey (così una riattivazione sostituisce la passkey precedente). */
+export async function getBioUserId() {
+  const meta = await getMeta();
+  if (!meta.bioUserId) {
+    meta.bioUserId = randomBytes(16);
+    await putMany({ meta });
+  }
+  return meta.bioUserId;
+}
+
+/** Accesso con il segreto restituito dalla passkey dopo Face ID. null se non valido. */
+export async function unlockWithPrf(prfOutput) {
+  const meta = await getMeta();
+  if (!meta?.bio) return null;
+  const dek = await unwrapDekWithKek(meta.bio.box, await kekFromPrf(prfOutput, meta.bio.hkdfSalt));
+  if (!dek) return null;
+  await registerSuccess(meta);
+  const data = await decryptJson(dek, await get('vault'));
+  return new Session(dek, data);
+}
+
 /** Sessione aperta: tiene in memoria la chiave e i record decifrati. */
 export class Session {
   constructor(dek, data) {
@@ -180,6 +210,20 @@ export class Session {
     const meta = await getMeta();
     meta.question = question.trim();
     meta.rec = await wrapDek(this.dek, normalizeAnswer(answer));
+    await putMany({ meta });
+  }
+
+  async enableBio(credId, prfSalt, prfOutput) {
+    const meta = await getMeta();
+    const hkdfSalt = randomBytes(16);
+    const box = await wrapDekWithKek(this.dek, await kekFromPrf(prfOutput, hkdfSalt));
+    meta.bio = { credId, prfSalt, hkdfSalt, box };
+    await putMany({ meta });
+  }
+
+  async disableBio() {
+    const meta = await getMeta();
+    delete meta.bio;
     await putMany({ meta });
   }
 

@@ -143,6 +143,9 @@ input:focus, textarea:focus { border-color: var(--accent); }
 .btn.danger { background: var(--danger); color: #fff; }
 .btn.block { width: 100%; }
 .btn:disabled { opacity: 0.55; cursor: default; }
+.btn.faceid { margin-top: 12px; background: var(--surface); color: var(--accent); }
+.btn.faceid svg { width: 24px; height: 24px; }
+.row-value { color: var(--text-2); font-size: 16px; }
 .link { color: var(--accent); margin-top: 18px; padding: 10px; font-size: 16px; }
 
 /* ---------- Barre ---------- */

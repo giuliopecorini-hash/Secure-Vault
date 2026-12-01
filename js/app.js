@@ -2,7 +2,7 @@
 import * as Store from './store.js';
 import { toCsv, parseCsv } from './csv.js';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.1.3';
 const MIN_PASSWORD = 8;
 const MIN_ANSWER = 3;
 
@@ -39,14 +39,14 @@ function setError(form, message) {
 
 /** Disabilita il pulsante durante un'operazione lenta (derivazione della chiave). */
 async function busy(button, label, fn) {
-  const old = button.textContent;
+  const old = [...button.childNodes];
   button.disabled = true;
   button.textContent = label;
   try {
     return await fn();
   } finally {
     button.disabled = false;
-    button.textContent = old;
+    button.replaceChildren(...old);
   }
 }
 
@@ -279,6 +279,188 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => { if (!externalActive) lock(); });
 window.addEventListener('pageshow', (e) => { if (e.persisted && !session) showLogin(); });
 
+// ---------- Face ID (passkey WebAuthn con estensione PRF) ----------
+// Safari richiede che ogni richiesta Face ID parta direttamente da un tocco:
+// per questo nessuna operazione asincrona precede le chiamate a navigator.credentials.
+const RP_NAME = 'Personal Secure Vault';
+let bioSupported = false;  // il dispositivo può usare Face ID con PRF
+let bioInfo = null;        // { credId, prfSalt } se Face ID è attivo
+
+async function detectBio() {
+  try {
+    if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) return false;
+    if (!(await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable())) return false;
+    if (PublicKeyCredential.getClientCapabilities) {
+      const caps = await PublicKeyCredential.getClientCapabilities();
+      if (caps && caps['extension:prf'] === false) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function refreshBio() {
+  bioSupported = await detectBio();
+  bioInfo = await Store.getBio();
+}
+
+function prfFirst(credential) {
+  const r = credential?.getClientExtensionResults?.().prf?.results?.first;
+  return r ? new Uint8Array(r) : null;
+}
+
+function bioCreate(userId, prfSalt) {
+  return navigator.credentials.create({
+    publicKey: {
+      rp: { name: RP_NAME, id: location.hostname },
+      user: { id: userId, name: RP_NAME, displayName: RP_NAME },
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' },
+      timeout: 60_000,
+      extensions: { prf: { eval: { first: prfSalt } } },
+    },
+  });
+}
+
+function bioGet(credId, prfSalt) {
+  return navigator.credentials.get({
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rpId: location.hostname,
+      allowCredentials: [{ type: 'public-key', id: credId }],
+      userVerification: 'required',
+      timeout: 60_000,
+      extensions: { prf: { eval: { first: prfSalt } } },
+    },
+  });
+}
+
+function bioErrorText(err) {
+  if (err?.name === 'NotAllowedError') return 'Verifica PassKey annullata o non riuscita.';
+  if (err?.name === 'SecurityError') return 'PassKey non disponibile da questo indirizzo.';
+  return 'PassKey non disponibile su questo dispositivo.';
+}
+
+const NO_PRF = 'Questo dispositivo non supporta lo sblocco con PassKey (su iPhone serve iOS 18 o successivo con Portachiavi iCloud attivo).';
+
+/** Finestra con un pulsante che avvia direttamente la richiesta Face ID. action() -> messaggio di errore o null. */
+function bioStepModal({ title, message, buttonLabel, action }) {
+  return openModal((box, close) => {
+    box.append(el('h3', null, title), el('p', null, message));
+    const error = el('p', 'form-error');
+    error.setAttribute('role', 'alert');
+    const buttons = el('div', 'buttons');
+    const go = modalButton(buttonLabel, 'primary', async () => {
+      error.textContent = '';
+      go.disabled = true;
+      beginExternal();
+      let err = null;
+      try { err = await action(); } finally { endExternal(); go.disabled = false; }
+      if (err) error.textContent = err;
+      else close(true);
+    });
+    go.prepend(icon('i-face'));
+    buttons.append(go, modalButton('Annulla', '', () => close(null)));
+    box.append(error, buttons);
+  });
+}
+
+async function enableBio() {
+  const s = session;
+  const ok = await formModal({
+    title: 'Sblocca con PassKey',
+    message: 'Inserisci la password per attivare lo sblocco con PassKey.',
+    fields: [{ name: 'current', label: 'Password di accesso', autocomplete: 'current-password' }],
+    submitLabel: 'Continua',
+    onSubmit: async (v) => ((await s.checkPassword(v.current)) ? null : 'Password errata.'),
+  });
+  if (!ok || session !== s) return;
+  const userId = await Store.getBioUserId();
+  const prfSalt = crypto.getRandomValues(new Uint8Array(32));
+  let credId = null;
+  let prf = null;
+
+  const created = await bioStepModal({
+    title: 'Attiva PassKey',
+    message: 'Tocca "Attiva" e conferma con lo sblocco del dispositivo. Verrà salvata una PassKey nel portachiavi.',
+    buttonLabel: 'Attiva',
+    action: async () => {
+      try {
+        const cred = await bioCreate(userId, prfSalt);
+        if (cred.getClientExtensionResults().prf?.enabled === false) return NO_PRF;
+        credId = new Uint8Array(cred.rawId);
+        prf = prfFirst(cred);
+        return null;
+      } catch (err) {
+        return bioErrorText(err);
+      }
+    },
+  });
+  if (!created || session !== s) return;
+
+  // Alcune versioni di iOS restituiscono il segreto solo in fase di accesso: serve una seconda conferma.
+  if (!prf) {
+    const confirmed = await bioStepModal({
+      title: 'Ultimo passaggio',
+      message: 'Conferma ancora una volta per completare l\'attivazione della PassKey.',
+      buttonLabel: 'Conferma',
+      action: async () => {
+        try {
+          prf = prfFirst(await bioGet(credId, prfSalt));
+          return prf ? null : NO_PRF;
+        } catch (err) {
+          return bioErrorText(err);
+        }
+      },
+    });
+    if (!confirmed || session !== s) return;
+  }
+
+  await s.enableBio(credId, prfSalt, prf);
+  await refreshBio();
+  renderSettings();
+  toast('PassKey attivata');
+}
+
+async function disableBio() {
+  const s = session;
+  const ok = await confirmModal({
+    title: 'Disattivare la PassKey?',
+    message: `Potrai accedere solo con la password. La PassKey resta salvata nel portachiavi del dispositivo (su iPhone: app Password, voce "${location.hostname}"): se vuoi, eliminala da lì.`,
+    confirmLabel: 'Disattiva',
+    danger: true,
+  });
+  if (!ok || session !== s) return;
+  await s.disableBio();
+  await refreshBio();
+  renderSettings();
+  toast('PassKey disattivata');
+}
+
+$('#btn-faceid').addEventListener('click', async () => {
+  const button = $('#btn-faceid');
+  const form = $('#form-login');
+  if (!bioInfo || button.disabled) return;
+  setError(form, '');
+  let assertion;
+  try {
+    assertion = await bioGet(bioInfo.credId, bioInfo.prfSalt); // nessun await prima: serve il gesto diretto
+  } catch (err) {
+    setError(form, bioErrorText(err) + ' Puoi accedere con la password.');
+    return;
+  }
+  const prf = prfFirst(assertion);
+  if (!prf) return setError(form, NO_PRF);
+  const opened = await busy(button, 'Apertura…', () => Store.unlockWithPrf(prf));
+  if (!opened) return setError(form, 'Sblocco con PassKey non riuscito. Usa la password.');
+  clearInterval(lockoutTimer);
+  session = opened;
+  form.reset();
+  await enterVault();
+});
+
 // ---------- Configurazione iniziale ----------
 $('#form-setup').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -329,6 +511,8 @@ async function applyLockout(form) {
 async function showLogin() {
   show('view-login');
   setError($('#form-login'), '');
+  await refreshBio();
+  $('#btn-faceid').hidden = !(bioSupported && bioInfo);
   await applyLockout($('#form-login'));
 }
 
@@ -577,15 +761,21 @@ function renderSettings() {
   for (const b of document.querySelectorAll('.segmented button')) {
     b.setAttribute('aria-checked', String(b.dataset.sort === sortOrder));
   }
+  $('#btn-faceid-toggle').hidden = !(bioSupported || bioInfo);
+  $('#faceid-state').textContent = bioInfo ? 'Attivo' : 'Non attivo';
   const n = session.records.length;
   $('#settings-info').textContent =
     `${n} record · Versione ${APP_VERSION}\nI dati sono cifrati e salvati solo su questo dispositivo.`;
 }
 
-function openSettings() {
+async function openSettings() {
+  await refreshBio();
+  if (!session) return;
   renderSettings();
   show('view-settings');
 }
+
+$('#btn-faceid-toggle').addEventListener('click', () => (bioInfo ? disableBio() : enableBio()));
 
 $('#btn-settings-back').addEventListener('click', () => { renderList(); show('view-list'); });
 $('#btn-lock2').addEventListener('click', lock);

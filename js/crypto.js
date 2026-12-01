@@ -61,6 +61,38 @@ export async function unwrapDek(box, secret) {
   }
 }
 
+// ---------- Face ID (passkey con estensione PRF) ----------
+// La passkey, dopo il riconoscimento, restituisce un segreto di 32 byte (PRF).
+// Da questo si deriva con HKDF una chiave che avvolge la stessa DEK.
+
+export async function kekFromPrf(prfOutput, salt) {
+  const base = await subtle.importKey('raw', prfOutput, 'HKDF', false, ['deriveKey']);
+  return subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('psv-faceid-v1') },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['wrapKey', 'unwrapKey']
+  );
+}
+
+export async function wrapDekWithKek(dek, kek) {
+  const iv = randomBytes(12);
+  const wrapped = new Uint8Array(await subtle.wrapKey('raw', dek, kek, { name: 'AES-GCM', iv }));
+  return { iv, wrapped };
+}
+
+export async function unwrapDekWithKek(box, kek) {
+  try {
+    return await subtle.unwrapKey(
+      'raw', box.wrapped, kek, { name: 'AES-GCM', iv: box.iv },
+      { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']
+    );
+  } catch {
+    return null;
+  }
+}
+
 export async function encryptJson(dek, value) {
   const iv = randomBytes(12);
   const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, dek, enc.encode(JSON.stringify(value))));

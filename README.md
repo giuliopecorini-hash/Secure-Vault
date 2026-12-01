@@ -10,7 +10,7 @@ Web app installabile (PWA) per iPhone: archivio personale cifrato di record **Ti
 | `css/app.css` | Grafica (tema chiaro e scuro automatico) |
 | `js/app.js` | Interfaccia e flussi (accesso, elenco, modifica, impostazioni, CSV) |
 | `js/store.js` | Archiviazione locale (IndexedDB), accesso, recupero, protezione dai tentativi |
-| `js/crypto.js` | Cifratura (AES-256-GCM, PBKDF2-SHA256 600.000 iterazioni) |
+| `js/crypto.js` | Cifratura (AES-256-GCM, PBKDF2-SHA256 600.000 iterazioni, HKDF per la PassKey) |
 | `js/csv.js` | Lettura e scrittura CSV (`Title,Notes`, UTF-8) |
 | `sw.js` | Funzionamento offline |
 | `manifest.webmanifest`, `icons/` | Installazione sulla schermata Home |
@@ -43,6 +43,7 @@ Nessuna libreria esterna e nessuna richiesta di rete: tutto il codice è in ques
 ## Note di sicurezza
 
 - Una chiave casuale AES-256 cifra tutti i record. Questa chiave è salvata due volte: una protetta dalla password e una dalla risposta di recupero, entrambe tramite PBKDF2-SHA256 con 600.000 iterazioni. Password e risposta non vengono mai memorizzate.
+- **PassKey (facoltativa; su iPhone si conferma con Face ID):** una passkey WebAuthn con estensione PRF (iOS 18+, Portachiavi iCloud) restituisce, solo dopo il riconoscimento, un segreto da cui si deriva con HKDF-SHA256 una terza chiave che avvolge la stessa DEK. Sul dispositivo restano salvati solo l'identificativo della passkey, i sali e la chiave avvolta. La passkey è legata al dominio di pubblicazione: se l'app cambia indirizzo, la PassKey va riattivata. Cambio e recupero password non invalidano la PassKey.
 - Dopo 5 tentativi errati (password o risposta) l'accesso viene sospeso per 30 secondi; l'attesa raddoppia a ogni ulteriore errore, fino a un massimo di 15 minuti.
 - Il blocco è immediato quando l'app passa in background. Una modifica non salvata viene conservata cifrata e riproposta al successivo accesso.
 - La risposta di recupero ignora maiuscole e spazi in eccesso. La sicurezza complessiva dipende dalla più debole tra password e risposta.
